@@ -90,6 +90,14 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
   }
 }
 
+vespa_is_truthy<-function(value) {
+  tolower(trimws(as.character(value))) %in% c("1", "true", "yes", "on")
+}
+
+vespa_parity_strict<-function() {
+  vespa_is_truthy(Sys.getenv("VESPA_PARITY_STRICT", unset=""))
+}
+
 #' Export to matrix
 #'
 #' This function exports tables in the unified vespa format to a matrix
@@ -97,10 +105,91 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
 #' @param datl Unified vespa format
 #' @param fillvalues Missing value imputation method ("rowmin": Row-wise (peptide) minimum; "colmin": Column-wise (run) minimum; NULL: Skip and use NA)
 #' @param jitter Add numerical noise to imputed missing values
+#' @param jitter_method Jitter implementation: "legacy", "vespa-v1", or "none"
+#' @param jitter_seed Seed used by deterministic jitter methods
+#' @param jitter_context Stable call-site label used by deterministic jitter methods
 #' @return matrix
 #' @import data.table
 #' @export
-export2mx<-function(datl, fillvalues=NA, jitter=TRUE) {
+export2mx<-function(datl, fillvalues=NA, jitter=TRUE,
+                    jitter_method=Sys.getenv("VESPA_JITTER_METHOD", unset="legacy"),
+                    jitter_seed=as.numeric(Sys.getenv("VESPA_JITTER_SEED", unset="42")),
+                    jitter_context=Sys.getenv("VESPA_JITTER_CONTEXT", unset="export2mx")) {
+  vespa_jitter_unit<-function(seed, context, axis, row_name, col_name) {
+    modulus<-2147483647
+    key<-paste0("vespa-jitter-v1|seed=", seed,
+                "|context=", context,
+                "|axis=", axis,
+                "|row=", row_name,
+                "|col=", col_name)
+    bytes<-as.integer(charToRaw(enc2utf8(key)))
+    state<-1
+    for (b in bytes) {
+      state<-(state * 33 + b + 1) %% modulus
+    }
+    (state + 0.5) / modulus
+  }
+
+  fill_vespa_v1<-function(mx, axis, seed, context) {
+    if (axis == "rowmin") {
+      for (i in seq_len(nrow(mx))) {
+        X<-mx[i,]
+        ja<-diff(sort(unique(X))[1:2])
+        if (is.na(ja)){ja<-0}
+        missing<-which(is.na(X))
+        if (length(missing) > 0) {
+          base<-min(X, na.rm=TRUE)
+          for (j in missing) {
+            u<-vespa_jitter_unit(seed, context, axis, rownames(mx)[i], colnames(mx)[j])
+            X[j]<-base + (2 * u - 1) * ja
+          }
+          mx[i,]<-X
+        }
+      }
+    } else if (axis == "colmin") {
+      for (j in seq_len(ncol(mx))) {
+        X<-mx[,j]
+        ja<-diff(sort(unique(X))[1:2])
+        if (is.na(ja)){ja<-0}
+        missing<-which(is.na(X))
+        if (length(missing) > 0) {
+          base<-min(X, na.rm=TRUE)
+          for (i in missing) {
+            u<-vespa_jitter_unit(seed, context, axis, rownames(mx)[i], colnames(mx)[j])
+            X[i]<-base + (2 * u - 1) * ja
+          }
+          mx[,j]<-X
+        }
+      }
+    }
+    mx
+  }
+
+  strict_mode<-vespa_parity_strict()
+  method_env<-Sys.getenv("VESPA_JITTER_METHOD", unset="")
+  seed_env<-Sys.getenv("VESPA_JITTER_SEED", unset="")
+  context_env<-Sys.getenv("VESPA_JITTER_CONTEXT", unset="")
+  fill_requires_policy<-!is.na(fillvalues) && !is.null(fillvalues) && fillvalues %in% c("rowmin", "colmin")
+
+  if (strict_mode && fill_requires_policy) {
+    if (missing(jitter_method) && !nzchar(method_env)) {
+      stop("VESPA_PARITY_STRICT requires an explicit jitter_method argument or VESPA_JITTER_METHOD for export2mx()")
+    }
+    if (missing(jitter_context) && !nzchar(context_env)) {
+      stop("VESPA_PARITY_STRICT requires an explicit jitter_context argument or VESPA_JITTER_CONTEXT for export2mx()")
+    }
+  }
+
+  jitter_method<-match.arg(jitter_method, c("legacy", "vespa-v1", "vespa_v1", "none"))
+  if (!isTRUE(jitter) || jitter_method == "none") {
+    jitter_method<-"none"
+  } else if (jitter_method == "vespa_v1") {
+    jitter_method<-"vespa-v1"
+  }
+  if (strict_mode && jitter_method == "vespa-v1" && missing(jitter_seed) && !nzchar(seed_env)) {
+    stop("VESPA_PARITY_STRICT requires an explicit jitter_seed argument or VESPA_JITTER_SEED for vespa-v1 export2mx()")
+  }
+
   # reduce data to top peptide query per phosphosite
   pqp_freq<-data.table(merge(unique(datl[,c("site_id","peptide_id")]), as.data.frame(table(datl$peptide_id),stringsAsFactors = FALSE), by.x="peptide_id", by.y="Var1"))
   pqp_top<-pqp_freq[pqp_freq[, .I[which.max(Freq)], by=site_id]$V1]
@@ -120,13 +209,17 @@ export2mx<-function(datl, fillvalues=NA, jitter=TRUE) {
     phosphoExp[is.na(phosphoExp)]<-fillvalues
   } else if (fillvalues=="rowmin") {
     # fill missing values row-wise
-    if (jitter) {
+    if (jitter_method == "vespa-v1") {
+      phosphoExp<-fill_vespa_v1(phosphoExp, "rowmin", jitter_seed, jitter_context)
+    } else if (jitter_method == "legacy") {
       phosphoExp<-t(apply(phosphoExp,1,function(X){ja<-diff(sort(unique(X))[1:2]); if (is.na(ja)){ja<-0}; X[is.na(X)]<-jitter(rep(min(X,na.rm=TRUE), sum(is.na(X))), amount=ja); return(X);}))
     } else {
       phosphoExp<-t(apply(phosphoExp,1,function(X){X[is.na(X)]<-min(X,na.rm=TRUE); return(X);}))
     }
   } else if (fillvalues=="colmin") {
-    if (jitter) {
+    if (jitter_method == "vespa-v1") {
+      phosphoExp<-fill_vespa_v1(phosphoExp, "colmin", jitter_seed, jitter_context)
+    } else if (jitter_method == "legacy") {
       phosphoExp<-apply(phosphoExp,2,function(X){ja<-diff(sort(unique(X))[1:2]); if (is.na(ja)){ja<-0}; X[is.na(X)]<-jitter(rep(min(X,na.rm=TRUE), sum(is.na(X))), amount=ja); return(X);})
     } else {
       phosphoExp<-apply(phosphoExp,2,function(X){X[is.na(X)]<-min(X,na.rm=TRUE); return(X);})
