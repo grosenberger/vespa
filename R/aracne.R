@@ -22,8 +22,8 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
   pqp_top<-pqp_freq[pqp_freq[, .I[which.max(Freq)], by=site_id]$V1]
   datl<-merge(datl, pqp_top[,c("site_id","peptide_id"),which=FALSE], by=c("site_id","peptide_id"))
 
-  # generate matrix
-  datm<-dcast(data.table(unique(datl[,c("peptide_id","run_id","peptide_intensity")])), peptide_id ~ run_id, value.var = "peptide_intensity")
+  # generate matrix (keyed by site_id for consistent GENE:UNIPROT:TAG naming)
+  datm<-dcast(data.table(unique(datl[,c("site_id","run_id","peptide_intensity")])), site_id ~ run_id, value.var = "peptide_intensity")
 
   # get annotation
   phosphoAnno<-as.matrix(datm[,1])
@@ -47,16 +47,16 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
   targets <- subset(datl, phosphosite!="PA")
 
   # write kinases
-  write.table(unique(subset(regulators, protein_id %in% kinases)$peptide_id), file=file.path(output_dir,"kinases.txt"), quote=FALSE, col.names=FALSE, row.names=FALSE, sep="\t")
+  write.table(unique(subset(regulators, protein_id %in% kinases)$site_id), file=file.path(output_dir,"kinases.txt"), quote=FALSE, col.names=FALSE, row.names=FALSE, sep="\t")
 
   # write kinases + phosphatases
-  write.table(unique(c(subset(regulators, protein_id %in% kinases)$peptide_id, subset(regulators, protein_id %in% phosphatases)$peptide_id)), file=file.path(output_dir,"kinases_phosphatases.txt"), quote=FALSE, col.names=FALSE, row.names=FALSE, sep="\t")
+  write.table(unique(c(subset(regulators, protein_id %in% kinases)$site_id, subset(regulators, protein_id %in% phosphatases)$site_id)), file=file.path(output_dir,"kinases_phosphatases.txt"), quote=FALSE, col.names=FALSE, row.names=FALSE, sep="\t")
 
   # write targets (only phosphopeptides or VIPER activity are used for targets, but not protein abundance)
   if (!is.null(target_sites)) {
-    target_ids<-unique(subset(targets, site_id %in% target_sites)$peptide_id)
+    target_ids<-unique(subset(targets, site_id %in% target_sites)$site_id)
   } else {
-    target_ids<-unique(targets$peptide_id)
+    target_ids<-unique(targets$site_id)
   }
   write.table(target_ids, file=file.path(output_dir,"targets.txt"), quote=FALSE, col.names=FALSE, row.names=FALSE, sep="\t")
 
@@ -64,25 +64,26 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
   if (!is.null(interactions)) {
     sapply(names(interactions), function(X){
       if ("site_id" %in% names(interactions[[X]])) {
-        regulator_ppi<-unique(regulators[,c("protein_id","peptide_id")])
-        names(regulator_ppi)<-c("regulator","regulator_peptide_id")
+        regulator_ppi<-unique(regulators[,c("protein_id","site_id")])
+        names(regulator_ppi)<-c("regulator","regulator_site_id")
 
-        target_ppi<-unique(targets[,c("site_id","peptide_id")])
-        names(target_ppi)<-c("site_id","target_peptide_id")
+        target_ppi<-unique(targets[,c("site_id")])
+        names(target_ppi)<-c("site_id")
 
-        phosphointeractions<-merge(merge(subset(interactions[[X]], confidence > confidence_threshold), regulator_ppi, by="regulator", allow.cartesian=TRUE), target_ppi, by="site_id", allow.cartesian=TRUE)[,c("regulator_peptide_id","target_peptide_id","confidence")]
+        phosphointeractions<-merge(merge(subset(interactions[[X]], confidence > confidence_threshold), regulator_ppi, by="regulator", allow.cartesian=TRUE), target_ppi, by="site_id", allow.cartesian=TRUE)[,c("regulator_site_id","site_id","confidence")]
+        names(phosphointeractions)<-c("regulator_site_id","target_site_id","confidence")
       } else {
-        regulator_ppi<-unique(regulators[,c("protein_id","peptide_id")])
-        names(regulator_ppi)<-c("regulator","regulator_peptide_id")
+        regulator_ppi<-unique(regulators[,c("protein_id","site_id")])
+        names(regulator_ppi)<-c("regulator","regulator_site_id")
 
-        target_ppi<-unique(targets[,c("protein_id","peptide_id")])
-        names(target_ppi)<-c("target","target_peptide_id")
+        target_ppi<-unique(targets[,c("protein_id","site_id")])
+        names(target_ppi)<-c("target","target_site_id")
 
-        phosphointeractions<-merge(merge(subset(interactions[[X]], confidence > confidence_threshold), regulator_ppi, by="regulator", allow.cartesian=TRUE), target_ppi, by="target", allow.cartesian=TRUE)[,c("regulator_peptide_id","target_peptide_id","confidence")]
+        phosphointeractions<-merge(merge(subset(interactions[[X]], confidence > confidence_threshold), regulator_ppi, by="regulator", allow.cartesian=TRUE), target_ppi, by="target", allow.cartesian=TRUE)[,c("regulator_site_id","target_site_id","confidence")]
       }
 
       if (restrict_interactions) {
-        phosphointeractions<-subset(phosphointeractions, regulator_peptide_id %in% unique(c(subset(regulators, protein_id %in% kinases)$peptide_id, subset(regulators, protein_id %in% phosphatases)$peptide_id)))
+        phosphointeractions<-subset(phosphointeractions, regulator_site_id %in% unique(c(subset(regulators, protein_id %in% kinases)$site_id, subset(regulators, protein_id %in% phosphatases)$site_id)))
       }
 
       write.table(phosphointeractions, file=file.path(output_dir,paste(X,"phosphointeractions.txt",sep="_")), quote=FALSE, row.names=FALSE, sep="\t")
@@ -433,17 +434,17 @@ hparacne2regulon<-function(afile, pfile, proteinlevel=FALSE, verbose=TRUE) {
   # Load peptides
   peptides<-fread(pfile)
 
-  # Map peptide identifiers to site identifiers
+  # Map site identifiers to protein identifiers
   if (!proteinlevel) {
     regulatorpeptides<-peptides[,c("protein_id","peptide_id","site_id"), with = FALSE]
     names(regulatorpeptides)<-c("regulator_protein_id","regulator_peptide_id","regulator_site_id")
-    aracne<-merge(aracne, regulatorpeptides, by.x="Regulator", by.y="regulator_peptide_id", allow.cartesian=TRUE)
+    aracne<-merge(aracne, regulatorpeptides, by.x="Regulator", by.y="regulator_site_id", allow.cartesian=TRUE)
   } else {
     aracne$regulator_protein_id<-aracne$regulator_site_id<-aracne$Regulator
   }
   targetpeptides<-peptides[,c("protein_id","peptide_id","site_id"), with = FALSE]
   names(targetpeptides)<-c("target_protein_id","target_peptide_id","target_site_id")
-  aracne<-merge(aracne, targetpeptides, by.x="Target", by.y="target_peptide_id", allow.cartesian=TRUE)
+  aracne<-merge(aracne, targetpeptides, by.x="Target", by.y="target_site_id", allow.cartesian=TRUE)
 
   # Remove interactions between sites of the same protein
   aracne<-subset(aracne, regulator_protein_id != target_protein_id)
