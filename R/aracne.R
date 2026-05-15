@@ -67,7 +67,7 @@ export2hparacne<-function(datl, output_dir, kinases, phosphatases, interactions=
         regulator_ppi<-unique(regulators[,c("protein_id","site_id")])
         names(regulator_ppi)<-c("regulator","regulator_site_id")
 
-        target_ppi<-unique(targets[,c("site_id")])
+        target_ppi<-unique(targets[,c("site_id"), drop=FALSE])
         names(target_ppi)<-c("site_id")
 
         phosphointeractions<-merge(merge(subset(interactions[[X]], confidence > confidence_threshold), regulator_ppi, by="regulator", allow.cartesian=TRUE), target_ppi, by="site_id", allow.cartesian=TRUE)[,c("regulator_site_id","site_id","confidence")]
